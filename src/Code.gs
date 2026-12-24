@@ -3,7 +3,8 @@
  *
  * Reads the markdown files in the "Tether Inbox" Google Drive folder (and its
  * subfolders), and keeps one row per idea in the Notion "Ideas" database.
- * Dated follow-up files (slug-YYYY-MM-DD.md) are merged into their idea's row.
+ * Dated follow-up files (slug-YYYY-MM-DD.md, slug-YYYY-MM-DD-2.md or
+ * slug-YYYY-MM-DD-some-words.md) are merged into their idea's row.
  *
  * Settings live in Project Settings > Script properties (never in this code):
  *   NOTION_TOKEN        your Notion integration's secret
@@ -58,7 +59,7 @@ function sync() {
       var slug = slugs[i], g = groups[slug];
       if (props.getProperty('g_' + slug) === g.signature) { skipped++; continue; }
       if (Date.now() - started > CFG.MAX_RUN_MS) { left++; continue; }
-      syncGroup_(slug, g, props);
+      if (!syncGroup_(slug, g, props, started + CFG.MAX_RUN_MS)) { left++; continue; }
       props.setProperty('g_' + slug, g.signature);
       done++;
     }
@@ -87,7 +88,7 @@ function listMarkdownFiles_() {
       var f = files.next();
       if (!/\.md$/i.test(f.getName()) || f.isTrashed()) continue;
       out.push({ file: f, id: f.getId(), name: f.getName(), folder: label,
-                 updated: f.getLastUpdated(), url: f.getUrl() });
+                 created: f.getDateCreated(), updated: f.getLastUpdated(), url: f.getUrl() });
     }
     var subs = folder.getFolders();
     while (subs.hasNext()) { var s = subs.next(); walk(s, s.getName()); }
@@ -96,20 +97,35 @@ function listMarkdownFiles_() {
 }
 
 var DATED = /-(\d{4}-\d{2}-\d{2})(?:-(\d+))?$/;
-
-function slugOf_(name) {
-  return name.replace(/\.md$/i, '').replace(DATED, '');
-}
+var LABELLED = /^(.+)-(\d{4}-\d{2}-\d{2})-(.+)$/;   // words after the date
 
 function buildGroups_(files) {
-  var groups = {};
+  var groups = {}, labelled = [];
+  function add(slug, f) { (groups[slug] = groups[slug] || { files: [] }).files.push(f); }
   files.forEach(function (f) {
     var stem = f.name.replace(/\.md$/i, '');
     var m = stem.match(DATED);
     f.date = m ? m[1] : null;
     f.seq = m && m[2] ? Number(m[2]) : (m ? 1 : 0);
-    var slug = slugOf_(f.name);
-    (groups[slug] = groups[slug] || { files: [] }).files.push(f);
+    f.label = '';
+    if (!m && LABELLED.test(stem)) { labelled.push(f); return; }
+    add(stem.replace(DATED, ''), f);
+  });
+  // "x-2026-12-23-rollover.md" is a follow-up to x only if x exists and both have
+  // the same title. Otherwise the date is part of the name and it is its own idea.
+  var joins = labelled.map(function (f) {
+    var m = f.name.replace(/\.md$/i, '').match(LABELLED), g = groups[m[1]];
+    if (!g) return null;
+    var main = g.files.filter(function (x) { return !x.date; })[0] || g.files[0];
+    return sameTitle_(titleOf_(f, m[1]), titleOf_(main, m[1])) ? m : null;
+  });
+  labelled.forEach(function (f, i) {
+    var m = joins[i];
+    if (!m) { add(f.name.replace(/\.md$/i, ''), f); return; }
+    f.date = m[2];
+    f.seq = 1;
+    f.label = m[3].replace(/-/g, ' ');
+    add(m[1], f);
   });
   // A dated file whose idea has no base file of the same name is merged by title
   // (for example "x-spec-2026-12-12.md" whose title matches "x.md").
@@ -137,6 +153,18 @@ function buildGroups_(files) {
   return groups;
 }
 
+function sameTitle_(a, b) {
+  function norm(t) { return t.toLowerCase().replace(/\s+/g, ' ').trim(); }
+  return norm(a) === norm(b);
+}
+
+// Oldest first. Several files can share a date, so the time they were made decides.
+function byDate_(a, b) {
+  var da = a.date || '0000', db = b.date || '0000';
+  if (da !== db) return da < db ? -1 : 1;
+  return (a.created - b.created) || (a.seq - b.seq);
+}
+
 // Titles are cached so a nightly run reads only files that changed.
 function titleOf_(f, slug) {
   var props = PropertiesService.getScriptProperties();
@@ -158,18 +186,14 @@ function read_(f) {
 
 // ---------------------------------------------------------------- one idea
 
-function syncGroup_(slug, g, props) {
+// Returns false if time ran out before the old text was cleared. The next run picks it up.
+function syncGroup_(slug, g, props, deadline) {
   g.files.forEach(function (f) { f.parsed = parse_(read_(f)); });
   var bases = g.files.filter(function (f) { return !f.date; })
     .sort(function (a, b) { return b.updated - a.updated; });
-  var updates = g.files.filter(function (f) { return f.date; })
-    .sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : a.seq - b.seq; });
+  var updates = g.files.filter(function (f) { return f.date; }).sort(byDate_);
   var main = bases[0] || updates[0];
-  var latest = g.files.slice().sort(function (a, b) {
-    var da = a.date || '0000', db = b.date || '0000';
-    if (da !== db) return da < db ? -1 : 1;
-    return a.updated - b.updated;
-  }).pop();
+  var latest = g.files.slice().sort(byDate_).pop();
 
   var meta = main.parsed.meta;
   var tags = {};
@@ -211,7 +235,7 @@ function syncGroup_(slug, g, props) {
   updates.forEach(function (f) {
     if (f === main) return;
     blocks.push(divider_());
-    blocks.push(heading_(2, 'Update ' + f.date + (f.seq > 1 ? ' (' + f.seq + ')' : '')));
+    blocks.push(heading_(2, 'Update ' + f.date + (f.label ? ' (' + f.label + ')' : f.seq > 1 ? ' (' + f.seq + ')' : '')));
     var line = [{ text: 'From ', gray: true }, { text: f.name, link: f.url }];
     if (f.parsed.meta.summary) line.push({ text: ': ' + f.parsed.meta.summary, italic: true });
     blocks.push(para_(line));
@@ -221,7 +245,7 @@ function syncGroup_(slug, g, props) {
   var pageId = findPage_(slug, props);
   if (pageId) {
     notion_('patch', '/pages/' + pageId, { properties: properties });
-    clearChildren_(pageId);
+    if (!clearChildren_(pageId, deadline)) return false;
   } else {
     var created = notion_('post', '/pages', { parent: { database_id: dbId_() }, properties: properties });
     pageId = created.id;
@@ -230,6 +254,7 @@ function syncGroup_(slug, g, props) {
   for (var i = 0; i < blocks.length; i += CFG.CHUNK) {
     notion_('patch', '/blocks/' + pageId + '/children', { children: blocks.slice(i, i + CFG.CHUNK) });
   }
+  return true;
 }
 
 function findPage_(slug, props) {
@@ -244,7 +269,7 @@ function findPage_(slug, props) {
   return res.results.length ? res.results[0].id : null;
 }
 
-function clearChildren_(pageId) {
+function clearChildren_(pageId, deadline) {
   var cursor = null, ids = [];
   do {
     var res = notion_('get', '/blocks/' + pageId + '/children?page_size=100' + (cursor ? '&start_cursor=' + cursor : ''));
@@ -253,7 +278,11 @@ function clearChildren_(pageId) {
     });
     cursor = res.has_more ? res.next_cursor : null;
   } while (cursor);
-  ids.forEach(function (id) { notion_('delete', '/blocks/' + id); });
+  for (var i = 0; i < ids.length; i++) {
+    if (Date.now() > deadline) return false;
+    notion_('delete', '/blocks/' + ids[i]);
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------- front matter

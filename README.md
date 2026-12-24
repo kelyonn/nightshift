@@ -34,7 +34,7 @@
 
 Ideas get written wherever you happen to be: a chat, your phone, a laptop. nightshift gives them one landing spot. Drop a markdown file into the `Tether Inbox` folder in Google Drive, and the next morning it is a row in your Notion Ideas database, with its title, summary, tags and full text.
 
-Write a follow-up as `same-slug-YYYY-MM-DD.md` and it is merged into the original row as an update section, instead of becoming a second row.
+Write a follow-up as `same-slug-YYYY-MM-DD.md` and it is merged into the original row as an update section, instead of becoming a second row. More than one in a day is fine: see [file names](#file-format).
 
 > [!TIP]
 > Only files that changed since the last run are sent to Notion, so a nightly run with nothing new finishes in seconds.
@@ -63,12 +63,21 @@ flowchart LR
     sync -- "create or update<br/>one page per slug" --> notion[("Notion<br/>Ideas database")]
 ```
 
-- Files are grouped by slug, the file name without `.md` and without a trailing date.
+- Files are grouped by slug, the file name without `.md` and without the follow-up date.
 - Each group gets a signature. A group whose signature matches the last run is skipped.
-- A run stops itself before Apps Script's six minute limit and schedules a follow-up a minute later to finish the rest.
+- A run stops itself before Apps Script's six minute limit, even partway through a long idea, and schedules a follow-up a minute later to finish the rest.
 - Requests are paced to stay under Notion's rate limit, and retried on 429 and 5xx.
 
 ## File format
+
+| File name | What happens |
+| --- | --- |
+| `garden.md` | The idea, one row |
+| `garden-2026-03-14.md` | Update to `garden` |
+| `garden-2026-03-14-2.md` | Second update that day |
+| `garden-2026-03-14-seed-list.md` | Update labelled "seed list", if `garden` exists and both files have the same `title`. Otherwise it is its own idea |
+
+Updates are added oldest first. Files that share a date go in the order they were created.
 
 ```markdown
 ---
